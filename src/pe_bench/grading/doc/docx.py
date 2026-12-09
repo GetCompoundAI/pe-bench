@@ -3,10 +3,12 @@ import posixpath
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import OrderedDict
 from collections.abc import Collection
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from pe_bench.core import Result
+from pe_bench.grading.workbook.xlsx import bytes_key
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
@@ -210,7 +212,24 @@ def wordiest_fresh_docx_name(
     return max(readable, key=lambda pair: word_count(pair[1]))[0]
 
 
+_DOCX_CACHE: OrderedDict[bytes, DocxDocument | None] = OrderedDict()
+_DOCX_CACHE_MAX = 16
+
+
 def inspect_docx(file_bytes: bytes) -> DocxDocument | None:
+    key = bytes_key(file_bytes)
+    if key in _DOCX_CACHE:
+        _DOCX_CACHE.move_to_end(key)
+        cached = _DOCX_CACHE[key]
+        return None if cached is None else replace(cached, levels=dict(cached.levels))
+    doc = _inspect_docx_uncached(file_bytes)
+    _DOCX_CACHE[key] = doc
+    if len(_DOCX_CACHE) > _DOCX_CACHE_MAX:
+        _DOCX_CACHE.popitem(last=False)
+    return None if doc is None else replace(doc, levels=dict(doc.levels))
+
+
+def _inspect_docx_uncached(file_bytes: bytes) -> DocxDocument | None:
     if not zipfile.is_zipfile(io.BytesIO(file_bytes)):
         return None
     with zipfile.ZipFile(io.BytesIO(file_bytes)) as archive:
@@ -369,6 +388,7 @@ class _StyleCascade:
         self._based_on: dict[str, str | None] = {}
         self._default_para: str | None = None
         self._default_rpr: ET.Element | None = None
+        self._chain_cache: dict[str | None, list[ET.Element]] = {}
         if styles is None:
             return
         run_defaults = styles.find(f"{W}docDefaults/{W}rPrDefault")
@@ -384,14 +404,19 @@ class _StyleCascade:
                 self._default_para = style_id
 
     def _chain(self, style_id: str | None) -> list[ET.Element]:
+        cached = self._chain_cache.get(style_id)
+        if cached is not None:
+            return cached
         found: list[ET.Element] = []
         seen: set[str] = set()
-        while style_id is not None and style_id not in seen:
-            seen.add(style_id)
-            elem = self._rpr.get(style_id)
+        cur = style_id
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            elem = self._rpr.get(cur)
             if elem is not None:
                 found.append(elem)
-            style_id = self._based_on.get(style_id)
+            cur = self._based_on.get(cur)
+        self._chain_cache[style_id] = found
         return found
 
     def run_chain(self, run: ET.Element, para: ET.Element) -> list[ET.Element]:
@@ -508,6 +533,7 @@ _CITATION_SEPARATOR = re.compile(r"[\s,;\u2013-]+")
 
 def _drop_citation_markers(body: ET.Element, cascade: "_StyleCascade") -> None:
     dropped: set[ET.Element] = set()
+    affected_paras: list[ET.Element] = []
     for para in body.iter(f"{W}p"):
         open_bookmarks: set[str] = set()
         markers: set[ET.Element] = set()
@@ -536,12 +562,14 @@ def _drop_citation_markers(body: ET.Element, cascade: "_StyleCascade") -> None:
             ):
                 markers.add(run)
         dropped |= markers
+        affected_paras.append(para)
     if not dropped:
         return
-    for parent in list(body.iter()):
-        for child in list(parent):
-            if child in dropped:
-                parent.remove(child)
+    for para in affected_paras:
+        for parent in list(para.iter()):
+            for child in list(parent):
+                if child in dropped:
+                    parent.remove(child)
 
 
 def xml_text(root: ET.Element) -> str:
