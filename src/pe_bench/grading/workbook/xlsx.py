@@ -1,3 +1,4 @@
+import hashlib
 import re
 import threading
 from collections import OrderedDict
@@ -140,6 +141,10 @@ def serial_to_date(value: object | None) -> date | None:
     return _EXCEL_EPOCH + timedelta(days=int(value))
 
 
+def bytes_key(data: bytes) -> bytes:
+    return len(data).to_bytes(8, "little") + hashlib.sha256(data).digest()
+
+
 class CellBudgetedCache[Value]:
     def __init__(
         self,
@@ -157,16 +162,17 @@ class CellBudgetedCache[Value]:
         self._lock = threading.Lock()
 
     def __call__(self, data: bytes) -> Value:
+        key = bytes_key(data)
         with self._lock:
-            held = self._held.get(data)
+            held = self._held.get(key)
             if held is not None:
-                self._held.move_to_end(data)
+                self._held.move_to_end(key)
                 return held[0]
         value = self._compute(data)
         cell_count = self._count_cells(value)
         with self._lock:
-            self._held[data] = (value, cell_count)
-            self._held.move_to_end(data)
+            self._held[key] = (value, cell_count)
+            self._held.move_to_end(key)
             held_cells = sum(count for _, count in self._held.values())
             while len(self._held) > 1 and (
                 len(self._held) > self.max_entries or held_cells > self.cell_budget
@@ -193,11 +199,12 @@ def to_workbook(data: bytes) -> Workbook:
     memo = grade_memo()
     if memo is None:
         return _parse_cache(data)
-    held = memo.workbooks.get(data)
+    key = bytes_key(data)
+    held = memo.workbooks.get(key)
     if held is None:
         held = _parse_cache(data)
         cell_count = _cells_in(held)
         if memo.workbook_cells + cell_count <= _parse_cache.cell_budget:
-            memo.workbooks[data] = held
+            memo.workbooks[key] = held
             memo.workbook_cells += cell_count
     return held
