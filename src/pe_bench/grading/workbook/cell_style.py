@@ -188,10 +188,15 @@ def sheet_style_signatures(
     styles = StylesheetEditor(book)
     palette = theme_rgbs(book)
     own = styles.get_cell_style(0)
+    visible_by_s: dict[int | None, dict[str, object]] = {}
     found: dict[str, dict[str, object]] = {}
     for coord, cell in book.sheets[sheet_name].cells.items():
-        style = own if cell.s is None else style_of(styles, cell)
-        visible = visible_style(style, palette=palette, normal=normal)
+        style_id = cell.s
+        visible = visible_by_s.get(style_id)
+        if visible is None:
+            style = own if style_id is None else style_of(styles, cell)
+            visible = visible_style(style, palette=palette, normal=normal)
+            visible_by_s[style_id] = visible
         if visible:
             found[coord] = visible
     return found

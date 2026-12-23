@@ -10,6 +10,7 @@ from pe_bench.grading.workbook.roles import (
     _fitted_evidence,
     logged_answer,
     workbook_evidence,
+    workbook_evidence_len,
 )
 from pe_bench.grading.workbook.xlsx import as_number
 from pe_bench.office.workbook.types import Workbook
@@ -102,14 +103,15 @@ async def locate_table(
     entities: Mapping[str, str] | None = None,
 ) -> list[TableRow]:
     budget = judge.locator_evidence_chars()
-    evidence = workbook_evidence(book)
     budget_note = ""
-    if len(evidence) > budget:
+    if workbook_evidence_len(book) > budget:
         evidence, budget_note = _fitted_evidence(
             book,
             " ".join([text, *columns.values(), *(entities or {}).values()]),
             budget,
         )
+    else:
+        evidence = workbook_evidence(book)
     question = (
         f"Locate this table in the delivered workbook: {text} Return one row per "
         + (
@@ -129,13 +131,13 @@ async def locate_table(
             if entities is not None
             else ""
         )
-        + f"{budget_note}WORKBOOK DATA:\n{evidence}"
     )
+    shown = f"{budget_note}WORKBOOK DATA:\n{evidence}"
     asked = question
     problems: list[str] = []
     for _attempt in range(TABLE_ATTEMPTS):
         answer = await logged_answer(
-            asked, LocatedTable, instruction=_TABLE_INSTRUCTION
+            asked, LocatedTable, instruction=_TABLE_INSTRUCTION, evidence=shown
         )
         problems = _table_problems(
             book, answer, None if entities is None else list(entities), columns
