@@ -4,6 +4,7 @@ from datetime import datetime
 
 import lxml.etree
 
+from pe_bench.office.utils.cell_coordinates import cell_coord_to_indices
 from pe_bench.office.workbook.excel.io.constants import Namespaces
 from pe_bench.office.workbook.excel.io.xml_functions import Element, is_true, safe_float
 from pe_bench.office.workbook.excel.type_coerce import datetime_to_serial_number
@@ -13,7 +14,7 @@ from pe_bench.office.workbook.types import (
     CellValueUnion,
     ExcelErrorType,
 )
-from pe_bench.office.workbook.utils import CellRangeMapper, cell_coord_to_indices
+from pe_bench.office.workbook.utils import CellRangeMapper
 
 logger = logging.getLogger(__name__)
 
