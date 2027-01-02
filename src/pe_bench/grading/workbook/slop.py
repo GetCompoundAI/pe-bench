@@ -1,13 +1,21 @@
 import bisect
 import math
 import re
-from collections import Counter, defaultdict
+import threading
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
 
 from pe_bench import store
-from pe_bench.core import Case, Check, JudgeLog, Result, Rubric, Ungradeable, judge_log
+from pe_bench.core import (
+    Case,
+    Check,
+    Result,
+    Rubric,
+    Ungradeable,
+    computed_once,
+    outcome,
+)
 from pe_bench.grading.answer.reported import nothing_delivered
 from pe_bench.grading.files import graded_on_the_built_workbook, named_in_answer
 from pe_bench.grading.workbook.datatables import (
@@ -15,7 +23,7 @@ from pe_bench.grading.workbook.datatables import (
     datatable_regions_from_bytes,
 )
 from pe_bench.grading.workbook.house_style import is_date_format
-from pe_bench.grading.workbook.xlsx import CellBudgetedCache, to_workbook
+from pe_bench.grading.workbook.xlsx import CellBudgetedCache, bytes_key, to_workbook
 from pe_bench.office.deliverable_checks.cells import (
     formula_at,
     number_format_code,
@@ -289,11 +297,15 @@ class _Table:
 
     def memo_columns(self) -> list[Cell]:
         labels = self.label_column()
+        by_col_cells: dict[int, list[Cell]] = defaultdict(list)
+        for row in self.body:
+            for one in row.cells:
+                by_col_cells[one.col].append(one)
         found = []
         for col, head in self.by_col.items():
             if col == labels or ENTITY_HEADER_RE.search(str(head.value)):
                 continue
-            filled = [one for row in self.body for one in row.cells if one.col == col]
+            filled = by_col_cells.get(col, ())
             if len(filled) < 2:
                 continue
             texts = [one for one in filled if one.kind == "text"]
@@ -364,6 +376,7 @@ def _coord(text: str) -> tuple[int, int]:
 
 def read(book: Workbook) -> tuple[list[str], dict[tuple[str, int, int], Cell]]:
     styles = StylesheetEditor(book)
+    dated_by_style: dict[int | None, bool] = {}
     ordered = sorted(
         book.sheets.items(),
         key=lambda item: item[1].index if item[1].index is not None else 0,
@@ -389,7 +402,11 @@ def read(book: Workbook) -> tuple[list[str], dict[tuple[str, int, int], Cell]]:
             if isinstance(value, bool):
                 cells[(name, row, col)] = Cell(name, row, col, "text", str(value))
             elif isinstance(value, (int, float)):
-                dated = is_date_format(number_format_code(style_of(styles, raw)))
+                style_id = raw.s
+                dated = dated_by_style.get(style_id)
+                if dated is None:
+                    dated = is_date_format(number_format_code(style_of(styles, raw)))
+                    dated_by_style[style_id] = dated
                 cells[(name, row, col)] = Cell(
                     name, row, col, "date" if dated else "num", value
                 )
@@ -642,14 +659,29 @@ def _cross_links(
 ) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
     inbound: dict[str, set[int]] = defaultdict(set)
     outbound: dict[str, set[int]] = defaultdict(set)
+    group_rows: dict[int, dict[str, set[int]]] = {}
+    merged_inbound: set[tuple[int, str]] = set()
     for cell in all_cells:
         if cell.kind != "formula":
             continue
+        cell_sheet = cell.sheet
         for group in edges.get(id(cell), ()):
-            for target in group:
-                if target.sheet != cell.sheet:
-                    outbound[cell.sheet].add(cell.row)
-                    inbound[target.sheet].add(target.row)
+            if not group:
+                continue
+            gid = id(group)
+            by_sheet = group_rows.get(gid)
+            if by_sheet is None:
+                by_sheet = defaultdict(set)
+                for target in group:
+                    by_sheet[target.sheet].add(target.row)
+                group_rows[gid] = by_sheet
+            for target_sheet, target_rows in by_sheet.items():
+                if target_sheet != cell_sheet:
+                    outbound[cell_sheet].add(cell.row)
+                    key = (gid, target_sheet)
+                    if key not in merged_inbound:
+                        merged_inbound.add(key)
+                        inbound[target_sheet].update(target_rows)
     return inbound, outbound
 
 
@@ -692,23 +724,37 @@ def _is_tie(row: Row, table: _Table | None) -> bool:
 
 
 def _islands(
-    all_cells: list[Cell], names: list[str], edges: dict[int, list[list[Cell]]]
+    all_cells: list[Cell],
+    names: list[str],
+    edges: dict[int, list[list[Cell]]],
+    *,
+    cross_links: tuple[dict[str, set[int]], dict[str, set[int]]] | None = None,
+    by_sheet: dict[str, list[Cell]] | None = None,
 ) -> set[str]:
-    inbound, outbound = _cross_links(all_cells, edges)
-    if not inbound.keys() | outbound.keys():
+    inbound, outbound = (
+        _cross_links(all_cells, edges) if cross_links is None else cross_links
+    )
+    linked_tabs = inbound.keys() | outbound.keys()
+    if not linked_tabs:
         return set()
-    with_values = [
-        name
-        for name in names
-        if any(
-            one.sheet == name and one.kind in ("num", "formula") for one in all_cells
-        )
-    ]
+    if by_sheet is None:
+        with_values = [
+            name
+            for name in names
+            if any(
+                one.sheet == name and one.kind in ("num", "formula")
+                for one in all_cells
+            )
+        ]
+    else:
+        with_values = [
+            name
+            for name in names
+            if any(one.kind in ("num", "formula") for one in by_sheet.get(name, ()))
+        ]
     if len(with_values) < 2:
         return set()
-    return {
-        name for name in with_values if name not in inbound.keys() | outbound.keys()
-    }
+    return {name for name in with_values if name not in linked_tabs}
 
 
 def _authored(
@@ -723,16 +769,36 @@ def _authored(
     }
 
 
-@lru_cache(maxsize=16)
+_MEASURE_CACHE_MAX = 16
+_measure_cache: OrderedDict[tuple[bytes, bytes | None, int], Measure] = OrderedDict()
+_measure_lock = threading.Lock()
+
+
 def measure(
     data: bytes, before: bytes | None = None, note_max_words: int = NOTE_MAX_WORDS
 ) -> Measure:
-    return measure_book(
+    key = (
+        bytes_key(data),
+        None if before is None else bytes_key(before),
+        note_max_words,
+    )
+    with _measure_lock:
+        cached = _measure_cache.get(key)
+        if cached is not None:
+            _measure_cache.move_to_end(key)
+            return cached
+    result = measure_book(
         to_workbook(data),
         None if before is None else to_workbook(before),
         note_max_words=note_max_words,
         datatables=datatable_regions_from_bytes(data),
     )
+    with _measure_lock:
+        _measure_cache[key] = result
+        _measure_cache.move_to_end(key)
+        while len(_measure_cache) > _MEASURE_CACHE_MAX:
+            _measure_cache.popitem(last=False)
+    return result
 
 
 def _in_datatable(cell: Cell, datatables: DataTableIndex) -> bool:
@@ -757,18 +823,26 @@ def measure_book(
 
     texts = [one for one in all_cells if one.kind == "text" and mine(one)]
     values = [one for one in all_cells if one.kind in ("num", "formula") and mine(one)]
-    islands = _islands(all_cells, names, edges)
+    by_sheet: dict[str, list[Cell]] = defaultdict(list)
+    for one in all_cells:
+        by_sheet[one.sheet].append(one)
     read_by_others, reads_others = _cross_links(all_cells, edges)
+    islands = _islands(
+        all_cells,
+        names,
+        edges,
+        cross_links=(read_by_others, reads_others),
+        by_sheet=by_sheet,
+    )
     scored_tabs = [
-        name
-        for name in names
-        if any(one.sheet == name and mine(one) for one in all_cells)
+        name for name in names if any(mine(one) for one in by_sheet.get(name, ()))
     ]
+    scored_tab_set = set(scored_tabs)
 
     doc_tabs: list[str] = []
     fact_sheets: set[str] = set()
     for name in names:
-        own = [one for one in all_cells if one.sheet == name]
+        own = by_sheet.get(name)
         if not own:
             continue
         own_values = [one for one in own if one.kind in ("num", "formula")]
@@ -777,7 +851,7 @@ def measure_book(
         linked_value_rows = sum(
             1 for number, row in rows[name].items() if row.values and number in linked
         )
-        if name in scored_tabs and (
+        if name in scored_tab_set and (
             (
                 len(own_values) / len(own) < DOC_TAB_VALUE_SHARE
                 and linked_value_rows <= TEXT_TAB_VALUE_ROWS
@@ -850,19 +924,32 @@ def measure_book(
     prose = [one for one in texts if one.role == "prose"]
     meta = [one for one in texts if META_RE.search(str(one.value))]
 
+    doc_tab_set = set(doc_tabs)
+    group_skipped: dict[int, Cell | None] = {}
     for sheet in rows.values():
         for row in sheet.values():
             if (
-                row.sheet in doc_tabs
+                row.sheet in doc_tab_set
                 or id(row) in checks_found
                 or (row.label and MEMO_LABEL_RE.search(str(row.label.value)))
             ):
                 continue
             for cell in row.cells:
                 for group in edges.get(id(cell), ()):
+                    gid = id(group)
+                    if gid in group_skipped:
+                        skipped = group_skipped[gid]
+                        if skipped is not None and skipped is not cell:
+                            skipped.referenced = True
+                            group_skipped[gid] = None
+                        continue
+                    skipped_self: Cell | None = None
                     for target in group:
-                        if target is not cell:
+                        if target is cell:
+                            skipped_self = target
+                        else:
                             target.referenced = True
+                    group_skipped[gid] = skipped_self
 
     dead: list[Row] = []
     checks: list[Row] = []
@@ -907,22 +994,18 @@ def measure_book(
             if memo or hardcoded or (subtotal and not block_end):
                 dead.append(row)
 
-    memo_tables = [
-        (table, columns)
-        for table in tables
-        if table.body and any(row.values for row in table.body)
-        for columns in (table.memo_columns(),)
-        if any(
-            mine(head)
-            or any(
-                mine(one)
-                for row in table.body
-                for one in row.cells
-                if one.col == head.col
-            )
-            for head in columns
-        )
-    ]
+    memo_tables = []
+    for table in tables:
+        if not (table.body and any(row.values for row in table.body)):
+            continue
+        columns = table.memo_columns()
+        if not columns:
+            continue
+        authored_cols = {
+            one.col for row in table.body for one in row.cells if mine(one)
+        }
+        if any(mine(head) or head.col in authored_cols for head in columns):
+            memo_tables.append((table, columns))
     excess = [max(0, len(columns) - MAX_MEMO_COLS) for (_, columns) in memo_tables]
     on_tab = [row for row in checks if row.sheet in check_tabs]
     extra_checks = (
@@ -1077,11 +1160,35 @@ def _shared_cells(content: bytes, given: bytes) -> int:
     )
 
 
-@lru_cache(maxsize=16)
+_BASELINE_CACHE_MAX = 16
+_baseline_cache: OrderedDict[tuple[bytes, tuple[bytes, ...]], int | None] = (
+    OrderedDict()
+)
+_baseline_lock = threading.Lock()
+
+
 def _baseline(content: bytes, inputs: tuple[bytes, ...]) -> bytes | None:
-    shared = [(_shared_cells(content, one), one) for one in inputs]
-    best = max(shared, key=lambda pair: pair[0], default=(0, None))
-    return best[1] if best[0] > 0 else None
+    if not inputs:
+        return None
+    key = (bytes_key(content), tuple(bytes_key(one) for one in inputs))
+    with _baseline_lock:
+        if key in _baseline_cache:
+            _baseline_cache.move_to_end(key)
+            idx = _baseline_cache[key]
+            return None if idx is None else inputs[idx]
+    best_count = 0
+    best_index: int | None = None
+    for index, one in enumerate(inputs):
+        count = _shared_cells(content, one)
+        if count > best_count:
+            best_count = count
+            best_index = index
+    with _baseline_lock:
+        _baseline_cache[key] = best_index
+        _baseline_cache.move_to_end(key)
+        while len(_baseline_cache) > _BASELINE_CACHE_MAX:
+            _baseline_cache.popitem(last=False)
+    return None if best_index is None else inputs[best_index]
 
 
 def _guard_check(
@@ -1113,39 +1220,26 @@ def _guard_check(
     return graded_on_the_built_workbook(inputs, check)
 
 
-def _remembered(check: Check) -> Check:
-    last: list[tuple[Result, JudgeLog | None, bool | Exception]] = []
-
-    async def passed(result: Result) -> bool:
-        log = judge_log()
-        if not (last and last[0][0] is result and last[0][1] is log):
-            try:
-                last[:] = [(result, log, await check(result))]
-            except Exception as raised:
-                last[:] = [(result, log, raised)]
-        outcome = last[0][2]
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
-
-    return passed
-
-
-def _earns_its_share(checks: list[Check], weights: list[int]) -> Check:
+def _earns_its_share(rubrics: list[Rubric]) -> Check:
 
     async def earned(result: Result) -> bool:
-        points = 0
-        for check, weight in zip(checks, weights):
+        points = 0.0
+        for one in rubrics:
             try:
-                passed = await check(result)
+                passed = await outcome(one, result)
             except Ungradeable:
                 raise
             except Exception:
                 passed = False
-            points += weight if passed else 0
-        return points >= EARNED_SHARE * sum(weights)
+            points += one.weight if passed else 0
+        return points >= EARNED_SHARE * sum(one.weight for one in rubrics)
 
-    return _remembered(earned)
+    async def shared(result: Result) -> bool:
+        return await computed_once(
+            (earned, id(result)), lambda: earned(result), holding=result
+        )
+
+    return shared
 
 
 def _gated(gate: Check | None, check: Check) -> Check:
@@ -1192,17 +1286,17 @@ def with_slop_guards(case: Case, *, note_max_words: int = NOTE_MAX_WORDS) -> Cas
         for name, file_id in case.files.items()
         if name.lower().endswith(WORKBOOK_SUFFIXES + (".csv",))
     }
-    checks = [_remembered(one.check) for one in case.rubrics]
+    kept = [
+        replace(one, weight=float(weight))
+        for (one, weight) in zip(case.rubrics, scaled)
+    ]
     return replace(
         case,
-        rubrics=[
-            replace(one, weight=float(weight), check=check)
-            for (one, weight, check) in zip(case.rubrics, scaled, checks)
-        ]
+        rubrics=kept
         + slop_rubrics(
             slop_total,
             workbook_inputs,
-            gate=_earns_its_share(checks, scaled),
+            gate=_earns_its_share(kept),
             note_max_words=note_max_words,
         ),
     )

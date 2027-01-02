@@ -12,6 +12,8 @@ from pe_bench.core import Ungradeable, Unreachable
 
 RECALC_TIMEOUT_SECONDS = 120
 RECALC_AT_ONCE = 4
+ITERATION_COUNT = 100
+ITERATION_EPSILON = 0.0001
 
 _running = threading.BoundedSemaphore(RECALC_AT_ONCE)
 
@@ -24,6 +26,20 @@ PACKAGE_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 WORKBOOK_PART = "xl/workbook.xml"
 WORKBOOK_RELS_PART = "xl/_rels/workbook.xml.rels"
 SHARED_STRINGS_PART = "xl/sharedStrings.xml"
+
+_BEFORE_CALC_PR = frozenset(
+    {
+        "fileVersion",
+        "fileSharing",
+        "workbookPr",
+        "workbookProtection",
+        "bookViews",
+        "sheets",
+        "functionGroups",
+        "externalReferences",
+        "definedNames",
+    }
+)
 
 RECALC_ON_LOAD_XCU = """<?xml version="1.0" encoding="UTF-8"?>
 <oor:items xmlns:oor="http://openoffice.org/2001/registry">
@@ -49,17 +65,25 @@ def _is_uncached(cell: etree._Element) -> bool:
 
 def _uncached_refs(package: zipfile.ZipFile, part: str) -> list[str]:
     refs: list[str] = []
+    c_tag = _tag("c")
+    row_tag = _tag("row")
     with package.open(part) as stream:
-        for _event, cell in etree.iterparse(
-            stream, events=("end",), tag=_tag("c"), resolve_entities=False
+        for _event, elem in etree.iterparse(
+            stream, events=("end",), tag=(c_tag, row_tag), resolve_entities=False
         ):
-            ref = cell.get("r")
-            if ref is not None and _is_uncached(cell):
-                refs.append(ref)
-            cell.clear(keep_tail=True)
-            row = cell.getparent()
-            while row is not None and cell.getprevious() is not None:
-                del row[0]
+            if elem.tag == c_tag:
+                ref = elem.get("r")
+                if ref is not None and _is_uncached(elem):
+                    refs.append(ref)
+                elem.clear(keep_tail=True)
+                parent = elem.getparent()
+                while parent is not None and elem.getprevious() is not None:
+                    del parent[0]
+            else:
+                elem.clear(keep_tail=True)
+                parent = elem.getparent()
+                while parent is not None and elem.getprevious() is not None:
+                    del parent[0]
     return refs
 
 
@@ -89,13 +113,46 @@ def _sheet_parts(package: zipfile.ZipFile) -> dict[str, str]:
 
 
 def _shared_strings(package: zipfile.ZipFile) -> list[str]:
-    if SHARED_STRINGS_PART not in package.namelist():
+    try:
+        stream = package.open(SHARED_STRINGS_PART)
+    except KeyError:
         return []
-    root = etree.fromstring(package.read(SHARED_STRINGS_PART))
-    return [
-        "".join(text.text or "" for text in item.iter(_tag("t")))
-        for item in root.iterfind(_tag("si"))
-    ]
+    strings: list[str] = []
+    t_tag = _tag("t")
+    with stream:
+        for _event, item in etree.iterparse(
+            stream, events=("end",), tag=_tag("si"), resolve_entities=False
+        ):
+            strings.append("".join(text.text or "" for text in item.iter(t_tag)))
+            item.clear(keep_tail=True)
+            parent = item.getparent()
+            while parent is not None and item.getprevious() is not None:
+                del parent[0]
+    return strings
+
+
+def _stream_computed_for_refs(
+    package: zipfile.ZipFile,
+    part: str,
+    needed: set[str],
+    strings: list[str],
+) -> dict[str, tuple[str | None, str] | None]:
+    found: dict[str, tuple[str | None, str] | None] = {}
+    c_tag = _tag("c")
+    row_tag = _tag("row")
+    with package.open(part) as stream:
+        for _event, elem in etree.iterparse(
+            stream, events=("end",), tag=(c_tag, row_tag), resolve_entities=False
+        ):
+            if elem.tag == c_tag:
+                ref = elem.get("r")
+                if ref in needed:
+                    found[ref] = _computed(elem, strings)
+            elem.clear(keep_tail=True)
+            parent = elem.getparent()
+            while parent is not None and elem.getprevious() is not None:
+                del parent[0]
+    return found
 
 
 def _cells_by_ref(root: etree._Element) -> dict[str, etree._Element]:
@@ -153,12 +210,45 @@ def _seed_profile(profile: Path) -> None:
     (user / "registrymodifications.xcu").write_text(RECALC_ON_LOAD_XCU)
 
 
-def _recalculated(data: bytes, soffice: str) -> bytes:
-    with tempfile.TemporaryDirectory() as raw:
+def _iterating(data: bytes) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(data)) as package:
+        book = etree.fromstring(package.read(WORKBOOK_PART))
+    calculation = book.find(_tag("calcPr"))
+    if calculation is None:
+        calculation = etree.Element(_tag("calcPr"))
+        preceding = [
+            one for one in book if etree.QName(one).localname in _BEFORE_CALC_PR
+        ]
+        book.insert(book.index(preceding[-1]) + 1 if preceding else 0, calculation)
+    calculation.set("iterate", "1")
+    calculation.set("iterateCount", str(ITERATION_COUNT))
+    calculation.set("iterateDelta", str(ITERATION_EPSILON))
+    return rebuilt(
+        data,
+        {
+            WORKBOOK_PART: etree.tostring(
+                book, xml_declaration=True, encoding="UTF-8", standalone=True
+            )
+        },
+    )
+
+
+def recalculated(data: bytes, *, iterative: bool) -> bytes:
+    soffice = shutil.which("soffice")
+    if soffice is None:
+        raise Unreachable(
+            "LibreOffice is not installed: `soffice` is not on PATH, so the "
+            "workbook cannot be recalculated"
+        )
+    try:
+        source_bytes = _iterating(data) if iterative else data
+    except (zipfile.BadZipFile, KeyError, etree.XMLSyntaxError):
+        source_bytes = data
+    with _running, tempfile.TemporaryDirectory() as raw:
         root = Path(raw)
         source = root / "in" / "book.xlsx"
         source.parent.mkdir(parents=True)
-        source.write_bytes(data)
+        source.write_bytes(source_bytes)
         _seed_profile(root / "profile")
         (root / "out").mkdir()
         command = [
@@ -224,46 +314,38 @@ def fill_cached_values(data: bytes) -> bytes:
     if not missing:
         return data
 
-    soffice = shutil.which("soffice")
-    if soffice is None:
-        raise Unreachable(
-            "LibreOffice is not installed: `soffice` is not on PATH, so the "
-            "workbook's missing cached values cannot be recalculated"
-        )
-    with _running:
-        with zipfile.ZipFile(io.BytesIO(data)) as package:
-            roots = {
-                name: etree.fromstring(package.read(parts[name])) for name in missing
-            }
-        recalculated = _recalculated(data, soffice)
+    resaved = recalculated(data, iterative=False)
 
-        replacements: dict[str, bytes] = {}
-        with zipfile.ZipFile(io.BytesIO(recalculated)) as package:
-            strings = _shared_strings(package)
-            their_parts = _sheet_parts(package)
-            for name, refs in missing.items():
-                part = their_parts.get(name)
-                if part is None:
+    replacements: dict[str, bytes] = {}
+    with (
+        zipfile.ZipFile(io.BytesIO(data)) as orig_package,
+        zipfile.ZipFile(io.BytesIO(resaved)) as package,
+    ):
+        strings = _shared_strings(package)
+        their_parts = _sheet_parts(package)
+        for name, refs in missing.items():
+            part = their_parts.get(name)
+            if part is None:
+                continue
+            theirs = _stream_computed_for_refs(package, part, set(refs), strings)
+            if not any(theirs.get(ref) is not None for ref in refs):
+                continue
+            root = etree.fromstring(orig_package.read(parts[name]))
+            ours = _cells_by_ref(root)
+            written = False
+            for ref in refs:
+                computed = theirs.get(ref)
+                if computed is None:
                     continue
-                theirs = _cells_by_ref(etree.fromstring(package.read(part)))
-                ours = _cells_by_ref(roots[name])
-                written = False
-                for ref in refs:
-                    their_cell = theirs.get(ref)
-                    if their_cell is None:
-                        continue
-                    computed = _computed(their_cell, strings)
-                    if computed is None:
-                        continue
-                    _write_value(ours[ref], computed[0], computed[1])
-                    written = True
-                if written:
-                    replacements[parts[name]] = etree.tostring(
-                        roots[name],
-                        xml_declaration=True,
-                        encoding="UTF-8",
-                        standalone=True,
-                    )
-        if not replacements:
-            return data
-        return rebuilt(data, replacements)
+                _write_value(ours[ref], computed[0], computed[1])
+                written = True
+            if written:
+                replacements[parts[name]] = etree.tostring(
+                    root,
+                    xml_declaration=True,
+                    encoding="UTF-8",
+                    standalone=True,
+                )
+    if not replacements:
+        return data
+    return rebuilt(data, replacements)
