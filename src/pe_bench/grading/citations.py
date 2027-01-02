@@ -4,7 +4,6 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import lru_cache
 from urllib.parse import urlsplit
 
 from pe_bench.core import Result, Rubric
@@ -133,76 +132,87 @@ class NativeCitation:
 NativeMap = dict[tuple[str, int, int], tuple[NativeCitation, ...]]
 
 
-@lru_cache(maxsize=8)
 def native_citations(data: bytes) -> NativeMap:
     return {}
 
 
-def comment_citations(data: bytes, sheet_name: str) -> dict[str, list[str]]:
+def _comments_for_sheet(
+    archive: zipfile.ZipFile,
+    names: set[str],
+    sheet_targets: dict[str, str],
+    sheet_name: str,
+) -> dict[str, list[str]]:
     found: dict[str, list[str]] = {}
+    target = sheet_targets.get(sheet_name)
+    if target is None:
+        return found
+    sheet_part = (
+        target.lstrip("/")
+        if target.startswith("/")
+        else posixpath.normpath(posixpath.join("xl", target))
+    )
+    folder, base = posixpath.split(sheet_part)
+    sheet_rels = posixpath.join(folder, "_rels", base + ".rels")
+    if sheet_rels not in names:
+        return found
+    for one in ET.fromstring(archive.read(sheet_rels)).iter(f"{_PKG}Relationship"):
+        kind = (one.get("Type") or "").lower()
+        if not (kind.endswith("/comments") or "threadedcomment" in kind):
+            continue
+        reference = one.get("Target") or ""
+        part = (
+            reference.lstrip("/")
+            if reference.startswith("/")
+            else posixpath.normpath(posixpath.join(folder, reference))
+        )
+        if part not in names:
+            continue
+        root = ET.fromstring(archive.read(part))
+        for comment in root.iter(f"{_MAIN}comment"):
+            coord = comment.get("ref")
+            if coord:
+                found.setdefault(coord, []).append(
+                    "".join(text.text or "" for text in comment.iter(f"{_MAIN}t"))
+                )
+        for comment in root.iter():
+            if comment.tag.rsplit("}", 1)[-1] != "threadedComment":
+                continue
+            coord = comment.get("ref")
+            if coord:
+                found.setdefault(coord, []).append(
+                    "".join(
+                        text.text or ""
+                        for text in comment.iter()
+                        if text.tag.rsplit("}", 1)[-1] == "text"
+                    )
+                )
+    return found
+
+
+def _sheet_targets(archive: zipfile.ZipFile, names: set[str]) -> dict[str, str]:
+    if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
+        return {}
+    rels = {
+        rel.get("Id"): rel.get("Target")
+        for rel in ET.fromstring(archive.read("xl/_rels/workbook.xml.rels")).iter(
+            f"{_PKG}Relationship"
+        )
+        if rel.get("Id") and rel.get("Target")
+    }
+    targets: dict[str, str] = {}
+    for sheet in ET.fromstring(archive.read("xl/workbook.xml")).iter(f"{_MAIN}sheet"):
+        name = sheet.get("name")
+        rid = sheet.get(f"{_REL}id")
+        if name and rid and rid in rels and name not in targets:
+            target = rels[rid]
+            if target is not None:
+                targets[name] = target
+    return targets
+
+
+def comment_citations(data: bytes, sheet_name: str) -> dict[str, list[str]]:
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         names = set(archive.namelist())
-        if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
-            return found
-        book = ET.fromstring(archive.read("xl/workbook.xml"))
-        rid = next(
-            (
-                one.get(f"{_REL}id")
-                for one in book.iter(f"{_MAIN}sheet")
-                if one.get("name") == sheet_name
-            ),
-            None,
+        return _comments_for_sheet(
+            archive, names, _sheet_targets(archive, names), sheet_name
         )
-        target = next(
-            (
-                one.get("Target")
-                for one in ET.fromstring(
-                    archive.read("xl/_rels/workbook.xml.rels")
-                ).iter(f"{_PKG}Relationship")
-                if one.get("Id") == rid
-            ),
-            None,
-        )
-        if rid is None or target is None:
-            return found
-        sheet_part = (
-            target.lstrip("/")
-            if target.startswith("/")
-            else posixpath.normpath(posixpath.join("xl", target))
-        )
-        folder, base = posixpath.split(sheet_part)
-        sheet_rels = posixpath.join(folder, "_rels", base + ".rels")
-        if sheet_rels not in names:
-            return found
-        for one in ET.fromstring(archive.read(sheet_rels)).iter(f"{_PKG}Relationship"):
-            kind = (one.get("Type") or "").lower()
-            if not (kind.endswith("/comments") or "threadedcomment" in kind):
-                continue
-            reference = one.get("Target") or ""
-            part = (
-                reference.lstrip("/")
-                if reference.startswith("/")
-                else posixpath.normpath(posixpath.join(folder, reference))
-            )
-            if part not in names:
-                continue
-            root = ET.fromstring(archive.read(part))
-            for comment in root.iter(f"{_MAIN}comment"):
-                coord = comment.get("ref")
-                if coord:
-                    found.setdefault(coord, []).append(
-                        "".join(text.text or "" for text in comment.iter(f"{_MAIN}t"))
-                    )
-            for comment in root.iter():
-                if comment.tag.rsplit("}", 1)[-1] != "threadedComment":
-                    continue
-                coord = comment.get("ref")
-                if coord:
-                    found.setdefault(coord, []).append(
-                        "".join(
-                            text.text or ""
-                            for text in comment.iter()
-                            if text.tag.rsplit("}", 1)[-1] == "text"
-                        )
-                    )
-    return found

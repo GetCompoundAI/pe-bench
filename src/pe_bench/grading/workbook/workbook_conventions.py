@@ -76,21 +76,31 @@ def font_convention_check(
             "workbook carries no stylesheet part; font colors not checkable",
         )
     palette = theme_rgbs(wb)
+    rgb_by_s: dict[int | None, tuple[int, int, int] | None] = {}
+    blue_by_s: dict[int | None, bool] = {}
+    custom_fill_by_s: dict[int | None, bool] = {}
     violations: list[str] = []
     for name in sheets:
         if name not in wb.sheets:
             continue
         sheet = wb.sheets[name]
         for coord, cell in sheet.cells.items():
+            style_id = cell.s
+            if style_id not in blue_by_s:
+                rgb = _font_rgb(styles, style_id, palette)
+                rgb_by_s[style_id] = rgb
+                blue_by_s[style_id] = rgb is not None and _is_blue(rgb)
+                custom_fill_by_s[style_id] = _has_custom_fill(styles, style_id)
+            blue = blue_by_s[style_id]
             is_formula = formula_at(sheet, coord) is not None
-            rgb = _font_rgb(styles, cell.s, palette)
-            blue = rgb is not None and _is_blue(rgb)
             if is_formula:
                 if blue:
                     violations.append(f"{name}!{coord}: formula in blue")
             elif as_number(cell.v) is not None and not is_period_header_cell(cell):
-                if not blue and not _has_custom_fill(styles, cell.s):
-                    violations.append(f"{name}!{coord}: input not blue rgb={rgb}")
+                if not blue and not custom_fill_by_s[style_id]:
+                    violations.append(
+                        f"{name}!{coord}: input not blue rgb={rgb_by_s[style_id]}"
+                    )
     ok = len(violations) <= max_violations
     return Check(
         check_id,
